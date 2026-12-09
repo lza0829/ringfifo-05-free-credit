@@ -10,4 +10,11 @@ export default defineConfig({
       '/api': 'http://127.0.0.1:13020',
     },
   },
+  preview: {
+    host: true,
+    port: 8020,
+    proxy: {
+      '/api': 'http://127.0.0.1:13020',
+    },
+  },
 })

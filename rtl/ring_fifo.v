@@ -1,5 +1,6 @@
-// 同步环形 FIFO：写口入队 / 读口出队 / 满空与水位
-// 底座故意在「几乎满」判定上留可改空间，方便出题
+// 同步环形 FIFO：写口入队 / 读口出队 / 满空与水位 / 剩余可写信用
+// 信用（free_credit）= 还能写入几格。它必须与水位同一组合口径推出：
+//   未满时信用 > 0；满时信用 = 0；满写抑制沿与信用归零沿同拍。
 module ring_fifo #(
     parameter DEPTH = 8,
     parameter WIDTH = 8,
@@ -16,7 +17,8 @@ module ring_fifo #(
     output reg  [WIDTH-1:0] rd_data,
     output wire             empty,
     output wire             almost_empty,
-    output wire [$clog2(DEPTH+1)-1:0] level
+    output wire [$clog2(DEPTH+1)-1:0] level,
+    output wire [$clog2(DEPTH+1)-1:0] free_credit
 );
     localparam PTR_W = $clog2(DEPTH);
 
@@ -34,7 +36,9 @@ module ring_fifo #(
     assign level = wr_ptr - rd_ptr;
     assign empty = (level == 0);
     assign full  = (level == DEPTH);
-    // 底座：almost_full 用「>= ALMOST_FULL」——题面可要求改成严格 > 或跟满绑一轴
+    // 信用与满沿由同一 level 推出：full==1 当且仅当 free_credit==0。
+    // 不写常量、不看页面文案：入队后 credit 降一，出队后升一，同拍读写不变。
+    assign free_credit = DEPTH - level;
     assign almost_full  = (level >= ALMOST_FULL);
     assign almost_empty = (level <= ALMOST_EMPTY);
 

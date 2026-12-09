@@ -37,24 +37,73 @@ class DrillBody(BaseModel):
 
 
 def _gates(extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    sim = (extra or {}).get("仿真") or ws._last_sim
-    synth = (extra or {}).get("综合") or ws._last_synth
+    extra = extra or {}
+    sim = extra.get("仿真") or ws._last_sim
+    synth = extra.get("综合") or ws._last_synth
     if sim is None:
         sim = {"通过": False, "失败条数": 1, "耗时毫秒": ws.stats.last_sim_ms}
     if synth is None:
         synth = {"通过": False, "锁存告警": 1, "耗时毫秒": ws.stats.last_synth_ms}
-    fail_n = int((extra or {}).get("未过条数", sim.get("失败条数") or 0))
-    faults = int((extra or {}).get("进程异常合计", ws.stats.process_faults))
+
+    fail_n = int(extra.get("未过条数", sim.get("失败条数") or 0))
+    faults = int(extra.get("进程异常合计", ws.stats.process_faults))
     sim_ms = float(sim.get("耗时毫秒") or 0)
     synth_ms = float(synth.get("耗时毫秒") or 0)
     latch = int(synth.get("锁存告警") or 0)
+
+    credit = sim.get("信用对账") or {}
+    credit_ok = bool(credit.get("通过")) and sim.get("信用来源") == "rtl-free-credit"
+    four = sim.get("四屏同票") or {}
+    four_ok = bool(four.get("通过"))
+    snaps = sim.get("满态快照") or []
+    snap_ok = bool(snaps) and all(int(s.get("信用", -1)) == 0 for s in snaps)
+    rounds = sim.get("轮次统计") or {}
+
+    def _tier_counts(v: dict[str, Any]) -> tuple[int, int]:
+        return int(v.get("轮数", 0)), int(v.get("满态附近", 0))
+
+    rounds_ok = bool(rounds) and all(
+        _tier_counts(v)[0] >= 3 and _tier_counts(v)[1] >= 5 for v in rounds.values()
+    )
+    switch_ok = bool(credit.get("切档隔离")) and int(credit.get("切档次数") or 0) > 0
+
     return {
-        "进程异常": {"通过": faults == 0, "实际": faults, "上限": 0, "说明": "仿真/综合不得异常退出"},
+        "进程异常": {"通过": faults == 0, "实际": faults, "上限": 0, "说明": "仿真/综合不得异常退出；异常保持零不影响信用判定"},
         "仿真对拍": {
             "通过": bool(sim.get("通过")) and fail_n == 0,
             "实际": fail_n,
             "上限": 0,
-            "说明": "波形节拍与期望水位须一致",
+            "说明": "波形节拍与期望水位/信用须同拍一致",
+        },
+        "信用对账": {
+            "通过": credit_ok,
+            "问题条数": len(credit.get("问题") or []),
+            "实际": credit.get("问题") or [],
+            "说明": "未满时信用不得为零，满时信用必须为零；入队降、出队升、同拍保持",
+        },
+        "四屏同票": {
+            "通过": four_ok,
+            "入队席信用": four.get("入队席信用"),
+            "水位牌占用": four.get("水位牌占用"),
+            "波迹满列": four.get("波迹满列"),
+            "摘要信用": four.get("摘要信用"),
+            "同轮": four.get("轮次"),
+            "说明": "入队席信用、水位牌占用、波迹满列、导出摘要同轮同票；任一反相整票未过",
+        },
+        "满态信用零": {
+            "通过": snap_ok,
+            "满态快照": len(snaps),
+            "说明": "每轮满态快照的信用必须为零，满写抑制沿与信用归零沿同拍",
+        },
+        "满半往返": {
+            "通过": rounds_ok,
+            "轮次": rounds,
+            "说明": "浅中深三档各至少三轮满到半满；满态附近每档累计至少五轮",
+        },
+        "切档隔离": {
+            "通过": switch_ok,
+            "切档次数": credit.get("切档次数"),
+            "说明": "切档后旧档信用账不得串到新档",
         },
         "锁存告警": {
             "通过": latch == 0 and bool(synth.get("通过")),
@@ -85,6 +134,7 @@ def health():
 @app.get("/api/status")
 def status():
     tools = ws.tool_status()
+    sim = ws._last_sim or {}
     return {
         "仿真次数": ws.stats.sim_count,
         "综合次数": ws.stats.synth_count,
@@ -93,7 +143,10 @@ def status():
         "实例数": len(INSTANCES),
         "仿真器就绪": tools["仿真器"],
         "综合器就绪": tools["综合器"],
-        "说明": "环队观测台运行中。队册、水位、波迹与综合哨均可查看。",
+        "信用来源": sim.get("信用来源"),
+        "末态信用": sim.get("末态信用"),
+        "轮次": sim.get("轮次"),
+        "说明": "环队观测台运行中。信用取自 RTL free_credit，四屏同轮同票。",
     }
 
 
@@ -112,9 +165,22 @@ def wave():
     return ws.wave_view()
 
 
+@app.get("/api/reconcile")
+def reconcile():
+    return ws.reconcile_view()
+
+
 @app.post("/api/sim/run")
 def sim_run():
-    sim = ws.run_sim()
+    sim = ws.run_sim(label="手动仿真")
+    gates = _gates({"仿真": sim})
+    return {"仿真": sim, "门槛": gates}
+
+
+@app.post("/api/sim/liar")
+def sim_liar():
+    """负例入口：把信用写成常数，验证门闩会红。"""
+    sim = ws.run_sim(variant="liar_credit", label="负例信用撒谎")
     gates = _gates({"仿真": sim})
     return {"仿真": sim, "门槛": gates}
 
@@ -149,7 +215,7 @@ def drill_run(body: DrillBody):
 @app.post("/api/drill/run-all")
 def drill_all():
     batch = ws.run_all_drills()
-    # 整批前确保综合也跑过，五门可同轮看
+    # 整批前确保综合也跑过，诸门可同轮看
     if ws._last_synth is None:
         ws.run_synth()
     gates = _gates(
@@ -172,25 +238,14 @@ def export_summary():
     if ws._last_synth is None:
         ws.run_synth()
     gates = _gates({})
-    sim = ws._last_sim or {}
-    synth = ws._last_synth or {}
-    lines = [
-        "环队 · 队况摘要",
-        f"时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
-        f"仿真：{'通过' if sim.get('通过') else '未过'} · 失败 {sim.get('失败条数')}",
-        f"末态水位：{sim.get('末态水位')} · 满：{sim.get('末态满')} · 空：{sim.get('末态空')}",
-        f"综合：{'通过' if synth.get('通过') else '未过'} · 锁存告警 {synth.get('锁存告警')}",
-        "门闩：",
-    ]
-    for name, g in gates.items():
-        lines.append(f"- {name}：{'过' if g['通过'] else '未过'} · {g['说明']}")
-    lines.append("实例：")
-    for inst in INSTANCES:
-        lines.append(f"- 〔{inst['编号']}〕{inst['队名']} · 深{inst['深度']} · 位宽{inst['位宽']}")
-    text = "\n".join(lines)
-    return {
-        "标题": "队况摘要",
-        "正文": text,
-        "行": [{"内容": ln} for ln in lines],
-        "整包通过": all(g["通过"] for g in gates.values()),
-    }
+    doc = ws.export_summary(gates)
+    doc["门槛"] = gates
+    return doc
+
+
+@app.post("/api/evidence/capture")
+def evidence_capture():
+    """落盘红/绿两份导出，时间戳可分；并回证只改页面文案不得变绿。"""
+    shots = ws.capture_evidence(_gates)
+    shots["门槛"] = _gates({})
+    return shots

@@ -9,3 +9,6 @@ data-smoke/
 data-live/
 *.log
 .DS_Store
+
+frontend/dist/
+evidence/
